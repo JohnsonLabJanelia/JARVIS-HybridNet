@@ -65,25 +65,50 @@ class SpeedMeter:
         self.cuda = str(device).startswith("cuda")
         self.reset()
 
+    # an epoch's first batches are not like the rest: the loader's workers
+    # start, CUDA and cuDNN choose their algorithms. Past this many batches
+    # the line also gives the rate of the rest alone.
+    WARM_UP = 10
+
     def reset(self):
         self.samples = 0
         self.wait = 0.0
         self.work = 0.0
+        self.batches = []                 # (waited, worked, samples) a batch
         self.started = time.perf_counter()
         self._mark = self.started
+        self._waited = 0.0
 
     def got_batch(self):
         now = time.perf_counter()
-        self.wait += now - self._mark
+        self._waited = now - self._mark
+        self.wait += self._waited
         self._mark = now
 
     def did_batch(self, n):
         if self.cuda:
             torch.cuda.synchronize()
         now = time.perf_counter()
-        self.work += now - self._mark
+        worked = now - self._mark
+        self.work += worked
         self._mark = now
         self.samples += n
+        self.batches.append((self._waited, worked, n))
+
+    def steady(self):
+        """Of the batches past the warm-up: samples a second, and the median
+        milliseconds a batch waited for data and spent in the network. None
+        when the epoch was too short to say."""
+        rest = self.batches[self.WARM_UP:]
+        if len(rest) < self.WARM_UP:
+            return None
+        seconds = sum(w + k for w, k, _ in rest)
+        if seconds <= 0:
+            return None
+        middle = len(rest) // 2
+        waited = sorted(w for w, _, _ in rest)[middle] * 1000.0
+        worked = sorted(k for _, k, _ in rest)[middle] * 1000.0
+        return sum(n for _, _, n in rest) / seconds, waited, worked
 
     def line(self, what, epoch):
         total = time.perf_counter() - self.started
@@ -91,6 +116,12 @@ class SpeedMeter:
         memory = ""
         if self.cuda:
             memory = f", {torch.cuda.max_memory_allocated() / 2**30:.1f} GB of GPU memory at the most"
+        steady = ""
+        rest = self.steady()
+        if rest is not None:
+            steady = (f"; past the first {self.WARM_UP} batches {rest[0]:.1f} a second, "
+                      f"a batch waiting {rest[1]:.0f} ms for data and "
+                      f"{rest[2]:.0f} ms in the network (medians)")
         return (f"[speed] {what} epoch {epoch}: {self.samples} samples in {total:.1f} s, "
                 f"{rate:.1f} a second; waiting for data {self.wait:.1f} s, "
-                f"the network {self.work:.1f} s{memory}")
+                f"the network {self.work:.1f} s{memory}{steady}")
