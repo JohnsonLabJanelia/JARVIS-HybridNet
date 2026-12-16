@@ -277,8 +277,12 @@ class Dataset2D(BaseDataset):
             img, keypoints_aug = self.augpipe(
                 image=img, keypoints=keypoints_iaa
             )
-        center[0][0] = keypoints_aug[0].x
-        center[0][1] = keypoints_aug[0].y
+        if bboxs[0][4] != -1:
+            center[0][0] = keypoints_aug[0].x
+            center[0][1] = keypoints_aug[0].y
+        # a picture without the animal keeps its (0, 0) placeholder, which the
+        # trainer's accuracy number leaves out. Moved by the affine
+        # augmentation, it was counted as if it were a labelled centre.
 
         joints = np.zeros((1, 1, 3))
         joints[0, :1, :3] = center.reshape([-1, 3])
