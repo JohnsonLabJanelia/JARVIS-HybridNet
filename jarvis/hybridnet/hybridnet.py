@@ -22,6 +22,7 @@ from .loss import MSELoss
 import jarvis.utils.utils as utils
 from jarvis.utils.logger import NetLogger, AverageMeter
 import jarvis.utils.clp as clp
+from jarvis.utils import train_speed
 
 import warnings
 #Filter out weird pytorch floordiv deprecation warning, don't know where it's
@@ -170,21 +171,25 @@ class HybridNet:
         :param start_epoch: Initial epoch for the training, set this if
                             training is continued from an earlier session
         """
-        training_generator = DataLoader(
-                    training_set,
-                    batch_size = self.cfg.HYBRIDNET.BATCH_SIZE,
-                    shuffle = True,
-                    num_workers =  self.cfg.DATALOADER_NUM_WORKERS,
-                    pin_memory = True)
-
-        val_generator = DataLoader(
-                    validation_set,
-                    batch_size = self.cfg.HYBRIDNET.BATCH_SIZE,
-                    shuffle = False,
-                    num_workers =  self.cfg.DATALOADER_NUM_WORKERS,
-                    pin_memory = True)
+        training_generator = train_speed.make_loader(training_set, self.cfg,
+                    self.cfg.HYBRIDNET.BATCH_SIZE, shuffle = True,
+                    drop_last = False)
+        val_generator = train_speed.make_loader(validation_set, self.cfg,
+                    self.cfg.HYBRIDNET.BATCH_SIZE, shuffle = False,
+                    drop_last = False)
         self._train_num_epochs = num_epochs
         self._train_steps_per_epoch = len(training_generator)
+        # on CUDA the 2D network's forward pass runs in 16-bit floats (model.py)
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        self.model.amp_2d = train_speed.use_amp(self.cfg, device)
+        speed = train_speed.SpeedMeter(device)
+        bench_steps = train_speed.bench_steps()
+        print(f'[speed] HybridNet: device {device}, batch '
+              f'{self.cfg.HYBRIDNET.BATCH_SIZE}, '
+              f'{self.cfg.DATALOADER_NUM_WORKERS} loader workers, mixed '
+              f'precision in the 2D network {"on" if self.model.amp_2d else "off"}'
+              + (f', epochs cut to {bench_steps} batches' if bench_steps else ''),
+              flush = True)
         self.model.train()
 
         latest_train_loss = 0
@@ -233,7 +238,9 @@ class HybridNet:
 
         for epoch in range(start_epoch, num_epochs):
             progress_bar = tqdm(training_generator)
+            speed.reset()
             for counter, data in enumerate(progress_bar):
+                speed.got_batch()
                 imgs = data[0].permute(0,1,4,2,3).float()
                 keypoints = data[1]
                 centerHM = data[2]
@@ -280,6 +287,7 @@ class HybridNet:
                 self.optimizer.step()
                 if self.cfg.HYBRIDNET.USE_ONECYLCLE:
                     self.scheduler.step()
+                speed.did_batch(imgs.shape[0])
 
                 self.lossMeter.update(loss.item())
                 self.accuracyMeter.update(acc.item())
@@ -291,7 +299,10 @@ class HybridNet:
                 if streamlitWidgets != None:
                     streamlitWidgets[1].progress(float(counter+1)
                                 / float(len(training_generator)))
+                if bench_steps and counter + 1 >= bench_steps:
+                    break
 
+            print(speed.line('HybridNet', epoch + 1), flush = True)
             latest_train_loss = self.lossMeter.read()
             train_losses.append(latest_train_loss)
             latest_train_acc = self.accuracyMeter.read()
@@ -320,7 +331,9 @@ class HybridNet:
 
             if epoch % self.cfg.HYBRIDNET.VAL_INTERVAL == 0:
                 self.model.eval()
-                for data in val_generator:
+                for val_count, data in enumerate(val_generator):
+                    if bench_steps and val_count >= bench_steps:
+                        break
                     with torch.no_grad():
                         imgs = data[0].permute(0,1,4,2,3).float()
                         keypoints = data[1]

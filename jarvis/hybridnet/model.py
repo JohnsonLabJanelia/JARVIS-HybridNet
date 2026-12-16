@@ -59,8 +59,15 @@ class HybridNetBackbone(nn.Module):
                 intrinsicMatrices, distortionCoefficients):
         batch_size = imgs.shape[0]
         self.heatmap_size = (img_size/2).int()
-        heatmaps_batch = self.effTrack(
-                imgs.reshape(-1,imgs.shape[2], imgs.shape[3], imgs.shape[4]))[1]
+        # the 2D network's forward pass in 16-bit floats where the trainer
+        # asks for it (amp_2d, on CUDA); what follows stays 32-bit: the 3D
+        # heatmaps are summed over the whole grid, which 16-bit floats cannot hold
+        with torch.autocast('cuda', dtype = torch.float16,
+                    enabled = bool(getattr(self, 'amp_2d', False))):
+            heatmaps_batch = self.effTrack(
+                    imgs.reshape(-1,imgs.shape[2], imgs.shape[3],
+                    imgs.shape[4]))[1]
+        heatmaps_batch = heatmaps_batch.float()
 
         heatmaps_batch = heatmaps_batch.reshape(batch_size, -1,
                 heatmaps_batch.shape[1],
