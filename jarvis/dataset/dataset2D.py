@@ -117,6 +117,42 @@ class Dataset2D(BaseDataset):
         self.transform = transforms.Compose(
             [Normalizer(mean=cfg.DATASET.MEAN, std=cfg.DATASET.STD)]
         )
+        self.cache = self._open_cache()
+
+    def _open_cache(self):
+        """The decode-once cache of this split's regions (region_cache.py):
+        the small copy of each picture for CenterDetect, the crop around each
+        annotation for KeypointDetect. None where no cache directory is
+        named."""
+        from jarvis.dataset.region_cache import cache_dir_of, open_or_build
+
+        if not cache_dir_of(self.cfg):
+            return None
+        key = {
+            "dataset": os.path.abspath(self.root_dir),
+            "set": self.set_name,
+            "annotations": self._annotations_fingerprint(),
+            "images": len(self.image_ids),
+            "cameras": self.cameras_to_use,
+        }
+        paths = [self._image_path(i) for i in range(len(self.image_ids))]
+        if self.mode == "CenterDetect":
+            size = int(self.cfg.CENTERDETECT.IMAGE_SIZE)
+            key.update(kind="center", size=size)
+            specs = [("resize", size)] * len(paths)
+            shape = (size, size)
+        else:
+            size = int(self.cfg.KEYPOINTDETECT.BOUNDING_BOX_SIZE)
+            hw = int(size / 2)
+            key.update(kind="keypoint", size=size)
+            specs = []
+            for idx in range(len(self.image_ids)):
+                bboxs, _ = self._load_annotations(idx)
+                cy = int((bboxs[0][1] + int(bboxs[0][3])) / 2)
+                cx = int((bboxs[0][0] + int(bboxs[0][2])) / 2)
+                specs.append(("crop", cx, cy, hw, 0))
+            shape = (size, size)
+        return open_or_build(self.cfg, key, paths, specs, shape)
 
     def _build_augpipe(self):
         augmentors = []
@@ -186,6 +222,13 @@ class Dataset2D(BaseDataset):
             )
 
         self.augpipe = iaa.Sequential(augmentors, random_order=False)
+        # the same without its first step, for a picture the cache has
+        # already made small (CenterDetect)
+        self.augpipe_small = (
+            iaa.Sequential(augmentors[1:], random_order=False)
+            if self.mode == "CenterDetect"
+            else None
+        )
 
     def __getitem__(self, idx):
         if self.mode == "CenterDetect":
@@ -194,7 +237,7 @@ class Dataset2D(BaseDataset):
             return self._get_item_keypoints(idx)
 
     def _get_item_center(self, idx):
-        img = self._load_image(idx)
+        img = None if self.cache is not None else self._load_image(idx)
         bboxs, keypoints = self._load_annotations(idx)
 
         # center_x = np.mean(np.array(keypoints[:,::3]))
@@ -210,11 +253,30 @@ class Dataset2D(BaseDataset):
         else:
             center = np.array([[0.0, 0.0, 1.0]])
         keypoints = center
-        keypoints_iaa = KeypointsOnImage(
-            [Keypoint(x=center[0][0], y=center[0][1])],
-            shape=(self.height, self.width, 3),
-        )
-        img, keypoints_aug = self.augpipe(image=img, keypoints=keypoints_iaa)
+        if self.cache is not None:
+            # the picture comes small from the cache: the centre is put where
+            # the resize would have put it, and the rest of the pipeline runs
+            size = self.cfg.CENTERDETECT.IMAGE_SIZE
+            keypoints_iaa = KeypointsOnImage(
+                [
+                    Keypoint(
+                        x=center[0][0] / self.width * size,
+                        y=center[0][1] / self.height * size,
+                    )
+                ],
+                shape=(size, size, 3),
+            )
+            img, keypoints_aug = self.augpipe_small(
+                image=self.cache.image(idx), keypoints=keypoints_iaa
+            )
+        else:
+            keypoints_iaa = KeypointsOnImage(
+                [Keypoint(x=center[0][0], y=center[0][1])],
+                shape=(self.height, self.width, 3),
+            )
+            img, keypoints_aug = self.augpipe(
+                image=img, keypoints=keypoints_iaa
+            )
         center[0][0] = keypoints_aug[0].x
         center[0][1] = keypoints_aug[0].y
 
@@ -233,28 +295,37 @@ class Dataset2D(BaseDataset):
         return self.transform(sample)
 
     def _get_item_keypoints(self, idx):
-        img = self._load_image(idx)
         bboxs, keypoints = self._load_annotations(idx)
         animal_size = np.max(
             [bboxs[0][3] - bboxs[0][1], bboxs[0][2] - bboxs[0][0]]
         )
         bbox_hw = int(self.cfg.KEYPOINTDETECT.BOUNDING_BOX_SIZE / 2)
-        center_y = min(
-            max(bbox_hw, int((bboxs[0][1] + int(bboxs[0][3])) / 2)),
-            img.shape[0] - bbox_hw,
-        )
-        center_x = min(
-            max(bbox_hw, int((bboxs[0][0] + int(bboxs[0][2])) / 2)),
-            img.shape[1] - bbox_hw,
-        )
-        img = img[
-            center_y - bbox_hw : center_y + bbox_hw,
-            center_x - bbox_hw : center_x + bbox_hw,
-            :,
-        ]
+        if self.cache is not None:
+            # the crop as the cache holds it, and where it lies in the picture
+            img = self.cache.image(idx)
+            x0, y0 = (int(v) for v in self.cache.where(idx)[:2])
+        else:
+            # cut from the picture's 8-bit pixels, then made floats: the same
+            # numbers as cutting the floats, without the whole picture as floats
+            full = self._load_image_u8(idx)
+            center_y = min(
+                max(bbox_hw, int((bboxs[0][1] + int(bboxs[0][3])) / 2)),
+                full.shape[0] - bbox_hw,
+            )
+            center_x = min(
+                max(bbox_hw, int((bboxs[0][0] + int(bboxs[0][2])) / 2)),
+                full.shape[1] - bbox_hw,
+            )
+            x0, y0 = center_x - bbox_hw, center_y - bbox_hw
+            img = (
+                full[y0 : y0 + 2 * bbox_hw, x0 : x0 + 2 * bbox_hw, :].astype(
+                    np.float32
+                )
+                / 255.0
+            )
         for i in range(0, keypoints.shape[1], 3):
-            keypoints[0, i] += -center_x + bbox_hw
-            keypoints[0, i + 1] += -center_y + bbox_hw
+            keypoints[0, i] += -x0
+            keypoints[0, i + 1] += -y0
 
         if self.set_name == "train":
             keypoints_iaa = KeypointsOnImage(
@@ -359,8 +430,10 @@ class Dataset2D(BaseDataset):
 
 class Normalizer(object):
     def __init__(self, mean, std):
-        self.mean = np.array([[mean]])
-        self.std = np.array([[std]])
+        # 32-bit: the trainer makes the picture 32-bit anyway, and a large
+        # crop's worth of 64-bit floats is a fifth of a sample's time
+        self.mean = np.array([[mean]], dtype=np.float32)
+        self.std = np.array([[std]], dtype=np.float32)
 
     def __call__(self, sample):
         image, heatmaps = sample[0], sample[1]

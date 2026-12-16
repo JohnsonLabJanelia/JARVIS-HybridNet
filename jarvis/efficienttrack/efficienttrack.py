@@ -23,6 +23,7 @@ from .loss import HeatmapLoss
 import jarvis.efficienttrack.utils as utils
 from jarvis.utils.logger import NetLogger, AverageMeter
 import jarvis.utils.clp as clp
+from jarvis.utils import train_speed
 
 import warnings
 #Filter out weird pytorch floordiv deprecation warning, don't know where it's
@@ -232,21 +233,30 @@ class EfficientTrack:
         :param start_epoch: Initial epoch for the training, set this if training
             is continued from an earlier session
         """
-        training_generator = DataLoader(
-                    training_set,
-                    batch_size = self.cfg.BATCH_SIZE,
-                    shuffle = True,
-                    num_workers =  self.main_cfg.DATALOADER_NUM_WORKERS,
-                    pin_memory = True,
+        training_generator = train_speed.make_loader(training_set,
+                    self.main_cfg, self.cfg.BATCH_SIZE, shuffle = True,
+                    drop_last = True)
+        val_generator = train_speed.make_loader(validation_set,
+                    self.main_cfg, self.cfg.BATCH_SIZE, shuffle = False,
                     drop_last = True)
 
-        val_generator = DataLoader(
-                    validation_set,
-                    batch_size = self.cfg.BATCH_SIZE,
-                    shuffle = False,
-                    num_workers =  self.main_cfg.DATALOADER_NUM_WORKERS,
-                    pin_memory = True,
-                    drop_last = True)
+        # on CUDA: the forward pass in 16-bit floats (the loss is taken in
+        # 32-bit: heatmaps go to 255, whose squares do not fit 16-bit floats
+        # well), and the convolutions' own memory layout
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        amp = train_speed.use_amp(self.main_cfg, device)
+        channels_last = train_speed.use_channels_last(self.main_cfg, device)
+        scaler = torch.amp.GradScaler('cuda', enabled = amp)
+        if channels_last:
+            self.model = self.model.to(memory_format = torch.channels_last)
+        speed = train_speed.SpeedMeter(device)
+        bench_steps = train_speed.bench_steps()
+        print(f'[speed] {self.mode}: device {device}, batch '
+              f'{self.cfg.BATCH_SIZE}, {self.main_cfg.DATALOADER_NUM_WORKERS} '
+              f'loader workers, mixed precision {"on" if amp else "off"}, '
+              f'channels-last {"on" if channels_last else "off"}'
+              + (f', epochs cut to {bench_steps} batches' if bench_steps else ''),
+              flush = True)
 
         self._train_num_epochs = num_epochs
         self._train_steps_per_epoch = len(training_generator)
@@ -299,28 +309,38 @@ class EfficientTrack:
 
         for epoch in range(start_epoch, num_epochs):
             progress_bar = tqdm(training_generator)
+            speed.reset()
             for count,data in enumerate(progress_bar):
+                speed.got_batch()
                 imgs = data[0].permute(0, 3, 1, 2).float()
                 heatmaps = data[1]
 
                 imgs = imgs.cuda()
+                if channels_last:
+                    imgs = imgs.contiguous(memory_format = torch.channels_last)
                 heatmaps = list(map(lambda x: x.cuda(non_blocking=True),
                             heatmaps))
                 keypoints = np.array(data[2]).reshape(-1,
                             self.cfg.NUM_JOINTS,3)[:,:,:2]
 
                 self.optimizer.zero_grad()
-                outputs = self.model(imgs)
+                with torch.autocast('cuda', dtype = torch.float16,
+                            enabled = amp):
+                    outputs = self.model(imgs)
+                if amp:
+                    outputs = [o.float() for o in outputs]
                 heatmaps_losses = self.criterion(outputs, heatmaps)
                 loss = 0
                 for idx in range(2):
                     if heatmaps_losses[idx] is not None:
                         heatmaps_loss = heatmaps_losses[idx].mean(dim=0)
                         loss = loss + heatmaps_loss
-                loss.backward()
-                self.optimizer.step()
+                scaler.scale(loss).backward()
+                scaler.step(self.optimizer)
+                scaler.update()
                 if self.cfg.USE_ONECYLCLE:
                     self.scheduler.step()
+                speed.did_batch(imgs.shape[0])
 
                 outs = outputs[1].clamp(0,255).detach()
                 acc = self.calculate_accuracy(outs, keypoints)
@@ -336,7 +356,10 @@ class EfficientTrack:
                 if streamlitWidgets != None:
                     streamlitWidgets[1].progress(float(count + 1)
                                 / float(len(training_generator)))
+                if bench_steps and count + 1 >= bench_steps:
+                    break
 
+            print(speed.line(self.mode, epoch + 1), flush = True)
             if not self.cfg.USE_ONECYLCLE:
                 self.scheduler.step(self.lossMeter.read())
 
@@ -363,17 +386,26 @@ class EfficientTrack:
 
             if (epoch + 1) % self.cfg.VAL_INTERVAL == 0:
                 self.model.eval()
-                for data in val_generator:
+                for val_count, data in enumerate(val_generator):
+                    if bench_steps and val_count >= bench_steps:
+                        break
                     with torch.no_grad():
                         imgs = data[0].permute(0, 3, 1, 2).float()
                         heatmaps = data[1]
                         keypoints = np.array(data[2]).reshape(-1,
                                     self.cfg.NUM_JOINTS,3)[:,:,:2]
                         imgs = imgs.cuda()
+                        if channels_last:
+                            imgs = imgs.contiguous(
+                                        memory_format = torch.channels_last)
                         heatmaps = list(map(lambda x: x.cuda(non_blocking=True),
                                     heatmaps))
 
-                        outputs = self.model(imgs)
+                        with torch.autocast('cuda', dtype = torch.float16,
+                                    enabled = amp):
+                            outputs = self.model(imgs)
+                        if amp:
+                            outputs = [o.float() for o in outputs]
                         heatmaps_losses = self.criterion(outputs,
                                     heatmaps)
 

@@ -190,6 +190,49 @@ class Dataset3D(BaseDataset):
             [Normalizer(mean=cfg.DATASET.MEAN, std=cfg.DATASET.STD)]
         )
         self._build_augpipe()
+        self.cache, self.cache_index = self._open_cache()
+
+    def _crop_margin(self):
+        """How far a training crop's middle is moved at random, at most, px
+        (__getitem__: +-0.3 of half the bounding box)."""
+        if self.set_name != "train":
+            return 0
+        return int(np.ceil(0.3 * int(self.cfg.KEYPOINTDETECT.BOUNDING_BOX_SIZE / 2)))
+
+    def _open_cache(self):
+        """The decode-once cache (region_cache.py) of the window around each
+        picture's annotation that any crop of __getitem__ lies in: the
+        bounding box and, for the training split, the margin its middle is
+        moved in. (None, None) where no cache directory is named, and in
+        analysis mode, which uses whole pictures."""
+        from jarvis.dataset.region_cache import cache_dir_of, open_or_build
+
+        if self.analysisMode or not cache_dir_of(self.cfg):
+            return None, None
+        size = int(self.cfg.KEYPOINTDETECT.BOUNDING_BOX_SIZE)
+        hw = int(size / 2)
+        margin = self._crop_margin()
+        ids = list(self.image_ids_all)
+        key = {
+            "dataset": os.path.abspath(self.root_dir),
+            "set": self.set_name,
+            "annotations": self._annotations_fingerprint(),
+            "images": len(ids),
+            "cameras": self.cameras_to_use,
+            "kind": "window3d",
+            "size": size,
+            "margin": margin,
+        }
+        paths, specs = [], []
+        for img_id in ids:
+            paths.append(self._image_path(img_id, is_id=True))
+            bboxs, _ = self._load_annotations(img_id, is_id=True)
+            cy = int((bboxs[0, 1] + int(bboxs[0, 3])) / 2)
+            cx = int((bboxs[0, 0] + int(bboxs[0, 2])) / 2)
+            specs.append(("window", cx, cy, hw, margin))
+        side = size + 2 * margin
+        cache = open_or_build(self.cfg, key, paths, specs, (side, side))
+        return cache, {img_id: i for i, img_id in enumerate(ids)}
 
     def _build_augpipe(self):
         augmentors = []
@@ -263,8 +306,15 @@ class Dataset3D(BaseDataset):
         bbox_hw = int(self.cfg.KEYPOINTDETECT.BOUNDING_BOX_SIZE / 2)
 
         for frame_idx, img_id in enumerate(frameset_ids):
-            img = self._load_image(img_id, is_id=True)
-            img_shape = img.shape[:-1]
+            if self.cache is not None:
+                at = self.cache_index[img_id]
+                wx0, wy0, _, _, full_w, full_h = (
+                    int(v) for v in self.cache.where(at)
+                )
+                img_shape = (full_h, full_w)
+            else:
+                img = self._load_image(img_id, is_id=True)
+                img_shape = img.shape[:-1]
             bboxs, _ = self._load_annotations(img_id, is_id=True)
             center_y = int((bboxs[0, 1] + int(bboxs[0, 3])) / 2)
             center_x = int((bboxs[0, 0] + int(bboxs[0, 2])) / 2)
@@ -275,7 +325,21 @@ class Dataset3D(BaseDataset):
             center_y = min(max(bbox_hw, center_y), img_shape[0] - bbox_hw)
             center_x = min(max(bbox_hw, center_x), img_shape[1] - bbox_hw)
             centerHM[frame_idx] = np.array([center_x, center_y])
-            if not self.analysisMode:
+            if self.cache is not None:
+                # the same crop, cut from the window the cache holds
+                window = self.cache.pixels(at)
+                img = (
+                    np.asarray(
+                        window[
+                            center_y - bbox_hw - wy0 : center_y + bbox_hw - wy0,
+                            center_x - bbox_hw - wx0 : center_x + bbox_hw - wx0,
+                            :,
+                        ],
+                        dtype=np.float32,
+                    )
+                    / 255.0
+                )
+            elif not self.analysisMode:
                 img = img[
                     center_y - bbox_hw : center_y + bbox_hw,
                     center_x - bbox_hw : center_x + bbox_hw,

@@ -87,16 +87,39 @@ class BaseDataset(Dataset):
         return len(self.image_ids)
 
 
-    def _load_image(self, image_index, is_id = False):
+    def _image_path(self, image_index, is_id = False):
         if is_id:
             file_name = self.imgs[image_index]['file_name']
         else:
             file_name = self.imgs[self.image_ids[image_index]]['file_name']
-        path = os.path.join(self.root_dir, self.set_name, file_name)
-        img = cv2.imread(path)
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        return os.path.join(self.root_dir, self.set_name, file_name)
+
+
+    def _load_image_u8(self, image_index, is_id = False):
+        """The picture as 8-bit RGB. A crop of it made into floats is the
+        same as the crop of _load_image's floats, without making floats of
+        the whole picture first."""
+        img = cv2.imread(self._image_path(image_index, is_id))
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+    def _load_image(self, image_index, is_id = False):
+        img = self._load_image_u8(image_index, is_id)
         img = img.astype(np.float32) / 255.
         return img
+
+
+    def _annotations_fingerprint(self):
+        """Names this split's annotation file by its contents: a cache made
+        for other annotations is then another cache."""
+        import hashlib
+        path = os.path.join(self.root_dir, 'annotations',
+                    'instances_' + self.set_name + '.json')
+        h = hashlib.sha1()
+        with open(path, 'rb') as f:
+            for block in iter(lambda: f.read(1 << 20), b''):
+                h.update(block)
+        return h.hexdigest()
 
 
     def _load_annotations(self, image_index, is_id = False):

@@ -29,7 +29,21 @@ _C.DATASET.VAL_SET = 'val'
 _C.DATASET.MEAN = [0.485, 0.456, 0.406]
 _C.DATASET.STD = [0.229, 0.224, 0.225]
 _C.DATASET.IMG_SIZE = None
+# Directory for the decode-once image caches (jarvis/dataset/region_cache.py);
+# '' = no cache, every sample decodes its whole picture. The environment
+# variable JARVIS_CACHE_DIR, where set, is used instead.
+_C.DATASET.CACHE_DIR = ''
+# A cache that would be larger than this many gigabytes is not made (the
+# crops of a large bounding box: such a sample is read from its picture).
+_C.DATASET.CACHE_MAX_GB = 40.0
 
+
+#How the networks are trained on a GPU (jarvis/utils/train_speed.py). None of
+#these change what is learned, only how fast: set one False to train as before.
+_C.TRAINING = CN()
+_C.TRAINING.MIXED_PRECISION = True   # the forward pass in 16-bit floats on CUDA; the loss and the weights stay 32-bit
+_C.TRAINING.CHANNELS_LAST = True     # the convolutions' memory layout on CUDA
+_C.TRAINING.PERSISTENT_WORKERS = True  # the data loader's workers are kept from one epoch to the next
 
 #EfficientTrack 2D Center Detector Configuration
 _C.CENTERDETECT = CN()
