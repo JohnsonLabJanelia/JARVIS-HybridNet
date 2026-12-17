@@ -13,6 +13,8 @@ import itertools
 import cv2
 import torch
 
+from jarvis.utils.calib_io import read_calib_matrix, check_intrinsics
+
 
 class ReprojectionTool:
     def __init__(self, root_dir, calib_paths):
@@ -108,10 +110,11 @@ class Camera:
                     'intrinsicMatrix')
         self.distortionCoeffccients = self.get_mat_from_file(calib_path,
                     'distortionCoefficients')
+        check_intrinsics(self.intrinsicMatrix, calib_path)
         self.cameraMatrix = np.transpose((np.concatenate((self.rotationMatrix,
                     self.position.reshape(1,3)), axis = 0)).dot(
                     self.intrinsicMatrix))
 
     def get_mat_from_file(self, filepath, nodeName):
-        fs = cv2.FileStorage(filepath, cv2.FILE_STORAGE_READ)
-        return fs.getNode(nodeName).mat()
+        # not cv2.FileStorage: see jarvis/utils/calib_io.py
+        return read_calib_matrix(filepath, nodeName)

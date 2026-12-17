@@ -12,6 +12,8 @@ import cv2
 import torch
 import torch.nn as nn
 
+from jarvis.utils.calib_io import read_calib_matrix, check_intrinsics
+
 from jarvis.utils.utils import CLIColors
 
 
@@ -109,8 +111,11 @@ class TorchCamera(nn.Module):
                     axis = 0), (self.intrinsicMatrix)), 0,1).float().to(device)
 
     def get_mat_from_file(self, filepath, nodeName):
-        fs = cv2.FileStorage(filepath, cv2.FILE_STORAGE_READ)
-        return fs.getNode(nodeName).mat()
+        # not cv2.FileStorage: see jarvis/utils/calib_io.py
+        mat = read_calib_matrix(filepath, nodeName)
+        if nodeName == 'intrinsicMatrix':
+            check_intrinsics(mat, filepath)
+        return mat
 
 
 
